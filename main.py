@@ -85,6 +85,8 @@ def kruskal(v, edges, wmin, b):
     total = 0
     taken = 0
     need = v - 1
+    if len(edges) < need:
+        return -1
     for key in edges:
         u = (key >> b) & mask
         x = key & mask
