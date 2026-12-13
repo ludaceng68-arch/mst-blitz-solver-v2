@@ -7,18 +7,40 @@ import sys
 # Reads stdin per the brief; falls back to /input/<id>.in and also
 # writes /output/<id>.out in that mode (harness file layout).
 #
-# v2 optimisation over v1 (tuple edges + find() calls): edges are packed
-# into single ints ((w - wmin) << 2b | u << b | v, b = bits for V) so the
-# sort is a plain int sort, and union-find find is inlined with path
-# halving. Kruskal beats heap-Prim here because the sort runs in C while
-# Prim's per-edge heap work is Python-level, for sparse and dense alike
-# at the sizes that fit the input; equal weights need no special casing.
+# Optimisations:
+# - Edges are packed into single ints, (w << 2b) | (u << b) | v with
+#   b = bits per vertex id, so sorting is a plain C int sort instead
+#   of tuple comparisons. No wmin offset pass is needed: the low 2b
+#   bits are always < 2**2b, so packed keys order by w first even for
+#   negative w (key lies in [w*2**2b, (w+1)*2**2b)), and the weight
+#   is recovered exactly with an arithmetic right shift.
+# - The pure-Python path packs in a single pass over the token list
+#   (no sliced u/v/w column copies, no separate min() scan).
+# - Union-find find is inlined with path halving; the scan stops as
+#   soon as V-1 edges are taken, so dense graphs rarely scan the
+#   whole edge list. Kruskal beats heap-Prim here because the sort
+#   runs in C while Prim's per-edge heap work is Python-level, for
+#   sparse and dense alike at the sizes that fit the input; equal
+#   weights need no special casing.
+# - Inputs over 4 MB take a numpy path when numpy is importable
+#   (vectorised parse/pack/sort, then the same union-find scan over
+#   a plain list), with a pure-Python fallback; below that the
+#   ~0.15s numpy import costs more than it saves. When every
+#   endpoint is in range (the common case) the numpy path packs
+#   from strided views instead of fancy-index copies, and it does
+#   not spend a temp-array pass filtering self-loops: a self-loop's
+#   endpoints share a root, so the scan skips it anyway.
+# - Validation: a truncated body (fewer than 3E integers) is -1
+#   rather than silently solving a partial graph; out-of-range
+#   endpoints are dropped (self-loops too on the pure-Python path,
+#   skipped by the scan on the numpy path), and fewer than V-1
+#   usable edges fast-fails to -1 before the scan.
 
 
 def packed_edges_numpy(data):
     # Large-input path: C-speed parse/pack/sort via numpy when present.
-    # Returns (v, edges, wmin, b) or None to fall back to pure Python.
-    # Measured locally on 1e6 edges: parse 0.99 s -> 0.13 s.
+    # Returns (v, edges, b) or None to fall back to pure Python (which
+    # also re-checks validity, so falling back is always safe).
     try:
         import numpy as np
     except Exception:
@@ -27,28 +49,37 @@ def packed_edges_numpy(data):
     if arr.size < 2:
         return None
     v, e = int(arr[0]), int(arr[1])
-    if v <= 1 or e < v - 1:
+    if v <= 1 or e < v - 1 or arr.size < 2 + 3 * e:
         return None
     body = arr[2:2 + 3 * e]
     us, vs, ws = body[0::3], body[1::3], body[2::3]
     if ws.size == 0:
         return None
-    wmin, wmax = int(ws.min()), int(ws.max())
     b = v.bit_length()
-    if wmax - wmin >= (1 << (62 - 2 * b)):
+    shift = b + b
+    # Packed keys must stay inside int64: |w| << shift plus the low
+    # 2b bits. Outside this range, fall back to Python big ints.
+    limit = 1 << (62 - shift)
+    if int(ws.min()) < -limit or int(ws.max()) >= limit:
         return None
-    keep = (us != vs) & (us >= 0) & (us < v) & (vs >= 0) & (vs < v)
-    keys = ((ws[keep] - wmin) << (2 * b)) | (us[keep] << b) | vs[keep]
+    # Self-loops are kept here on purpose: kruskal() finds the same
+    # root for both endpoints and skips them, so filtering them out
+    # would only cost an extra temp-array pass over every edge.
+    if us.min() >= 0 and vs.min() >= 0 and us.max() < v and vs.max() < v:
+        keys = (ws << shift) | (us << b) | vs
+    else:
+        keep = (us >= 0) & (us < v) & (vs >= 0) & (vs < v)
+        keys = (ws[keep] << shift) | (us[keep] << b) | vs[keep]
     keys.sort()
-    return v, keys.tolist(), wmin, b
+    return v, keys.tolist(), b
 
 
 def solve(data):
     if len(data) > 4_000_000:
         packed = packed_edges_numpy(data)
         if packed is not None:
-            v, edges, wmin, b = packed
-            return kruskal(v, edges, wmin, b)
+            v, edges, b = packed
+            return kruskal(v, edges, b)
     nums = list(map(int, data.split()))
     if len(nums) < 2:
         return -1
@@ -57,36 +88,35 @@ def solve(data):
         return -1
     if v == 1:
         return 0
-    if e < v - 1:
+    if e < v - 1 or len(nums) < 2 + 3 * e:
         return -1
-    body = nums[2:2 + 3 * e]
-    us = body[0::3]
-    vs = body[1::3]
-    ws = body[2::3]
-    if not ws:
-        return -1
-    wmin = min(ws)
     b = v.bit_length()
     shift = b + b
-    edges = [
-        ((w - wmin) << shift) | (u << b) | x
-        for u, x, w in zip(us, vs, ws)
-        if u != x and 0 <= u < v and 0 <= x < v
-    ]
+    edges = []
+    append = edges.append
+    del nums[2 + 3 * e:]  # drop any trailing tokens, no body copy
+    it = iter(nums)
+    next(it)
+    next(it)
+    for u in it:
+        x = next(it)
+        w = next(it)
+        if u != x and 0 <= u < v and 0 <= x < v:
+            append((w << shift) | (u << b) | x)
     edges.sort()
-    return kruskal(v, edges, wmin, b)
+    return kruskal(v, edges, b)
 
 
-def kruskal(v, edges, wmin, b):
-    shift = b + b
-    parent = list(range(v))
-    size = [1] * v
-    mask = (1 << b) - 1
-    total = 0
-    taken = 0
+def kruskal(v, edges, b):
     need = v - 1
     if len(edges) < need:
         return -1
+    shift = b + b
+    mask = (1 << b) - 1
+    parent = list(range(v))
+    size = [1] * v
+    total = 0
+    taken = 0
     for key in edges:
         u = (key >> b) & mask
         x = key & mask
@@ -101,7 +131,7 @@ def kruskal(v, edges, wmin, b):
                 u, x = x, u
             parent[x] = u
             size[u] += size[x]
-            total += (key >> shift) + wmin
+            total += key >> shift
             taken += 1
             if taken == need:
                 return total

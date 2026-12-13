@@ -26,16 +26,26 @@ bounty ($2 USDC, 10 places, no entry fee, entries close
 Kruskal with union-find (path halving, union by size), tuned for
 Python constant factors:
 
-- Edges are packed into single ints,
-  `((w - wmin) << 2b) | (u << b) | v` with `b` bits per vertex id, so
-  sorting is a plain C int sort instead of tuple comparisons.
+- Edges are packed into single ints, `(w << 2b) | (u << b) | v` with
+  `b` bits per vertex id, so sorting is a plain C int sort instead of
+  tuple comparisons. No weight-offset pass is needed: the low `2b`
+  bits are always below `2**2b`, so keys order by `w` first even for
+  negative weights, and `w` is recovered by an arithmetic shift.
+- The pure-Python path packs in one pass over the tokens (no sliced
+  column copies, no separate `min()` scan); a truncated body with
+  fewer than `3E` integers is rejected as `-1`.
 - Find is inlined in the scan loop; the scan stops as soon as `V-1`
   edges are taken, so dense graphs rarely scan the whole edge list.
 - Inputs over 4 MB take a numpy path when numpy is importable
   (vectorised parse/pack/sort, then the same union-find scan over a
-  plain list), with a pure-Python fallback. Kruskal is kept for both
-  sparse and dense shapes: its sort runs in C, while heap-Prim's
-  per-edge work is Python-level. Equal weights need no special case.
+  plain list), with a pure-Python fallback; below that the numpy
+  import costs more than it saves. When every endpoint is in range
+  it packs from strided views instead of fancy-index copies, and
+  it skips the temp-array self-loop filter — the scan rejects
+  self-loops by root equality anyway.
+  Kruskal is kept for both sparse and dense shapes: its sort runs in
+  C, while heap-Prim's per-edge work is Python-level. Equal weights
+  need no special case.
 
 ## Local verification
 
